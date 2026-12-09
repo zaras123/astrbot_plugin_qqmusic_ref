@@ -156,7 +156,6 @@ class LibraryWebTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-
     async def test_group_list_accepts_icqq_objects(self):
         class Group:
             def __init__(self, gid, name, members):

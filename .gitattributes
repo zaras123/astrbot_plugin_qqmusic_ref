@@ -1,0 +1,2 @@
+resources/themes/**/*.html text eol=lf
+resources/themes/**/*.css text eol=lf

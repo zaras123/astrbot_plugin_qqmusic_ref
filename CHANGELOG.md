@@ -2,6 +2,10 @@
 
 这里只记录 AstrBot 分支的版本；Karin 与 Yunzai 的历史不计入。
 
+## v2.1.36
+
+仓库补充了 v2.1.35 的[审核复核材料](https://github.com/zaras123/astrbot_plugin_qqmusic_ref/tree/2a01ded/docs/security)和本地扫描摘要。本次不改动插件运行代码，未确认 VirusTotal 检出原因。
+
 ## v2.1.35
 
 兼容 AstrBot 4.30.4 的 MCP 工具命名和手动接入会话绑定。新增可选判断模型预筛（默认关闭）。aiocqhttp 长语音被拒后分段投递，文件支持跨目录内联上传和压缩重试，超时不重复发送。

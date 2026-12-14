@@ -1,0 +1,11 @@
+; Action on detect:	Report only
+; Scan objects:	All objects
+; Time Finish:	2026-12-14 20:50:40
+; Processed objects:	293
+; Total OK:	293
+; Total detected:	0
+; Suspicions:	0
+; Total skipped:	0
+; Password protected:	0
+; Corrupted:	0
+; Errors:	0

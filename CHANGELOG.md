@@ -2,6 +2,11 @@
 
 这里只记录 AstrBot 分支的版本；Karin 与 Yunzai 的历史不计入。
 
+## v2.2.0
+
+- 新增可选的 AI 翻唱命令 `#qqm翻唱 歌名` 和 MCP 工具 `qqmusic_sing`，默认关闭，不改变普通点歌。
+- 支持本地 RVC、翻唱网关、MiMo 歌词演唱和兼容 OpenAI 的 TTS 朗读。后台受理不代表已发送，失败不回退原唱。详见[配置指南](docs/ai-sing.md)。
+
 ## v2.1.36
 
 仓库补充了 v2.1.35 的[审核复核材料](https://github.com/zaras123/astrbot_plugin_qqmusic_ref/tree/2a01ded/docs/security)和本地扫描摘要。本次不改动插件运行代码，未确认 VirusTotal 检出原因。

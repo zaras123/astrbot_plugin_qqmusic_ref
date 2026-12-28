@@ -197,26 +197,111 @@ async def download_audio(
         out.unlink(missing_ok=True)
 
 
-async def _ffmpeg_mp3(path: str, limit: int | None = None, *, compact: bool = False, onebot_voice: bool = False) -> str:
-    suffix = "_compact.mp3" if compact else "_voice.mp3"
-    output = str(Path(path).with_name(Path(path).stem + suffix))
-    args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", path, "-vn"]
-    if limit:
-        args += ["-t", str(limit)]
-    if onebot_voice:
-        args += ["-ac", "1", "-ar", "24000"]
-    bitrate = "48k" if onebot_voice else ("64k" if compact else "128k")
+def _is_flac_tail_error(stderr: str) -> bool:
+    """FFmpeg 8 treats QQ FLAC trailing bytes after the last frame as an extra packet."""
+    text = str(stderr or "")
+    if not all(token in text for token in ("invalid sync code", "invalid frame header", "decode_frame() failed")):
+        return False
+    return not re.search(
+        r"overread|invalid residual|header crc mismatch|illegal sample rate|invalid channel|"
+        r"reserved blocksize|broken stream|invalid padding",
+        text,
+        re.I,
+    )
+
+
+async def _capture_process(*args: str, timeout: float) -> tuple[int, bytes, bytes]:
     process = await asyncio.create_subprocess_exec(
-        *args, "-c:a", "libmp3lame", "-b:a", bitrate, output,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
-        if await asyncio.wait_for(process.wait(), timeout=45) != 0 or Path(output).stat().st_size < 256:
-            raise RuntimeError("音频转码失败")
+        out, err = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        return process.returncode or 0, out, err
     except BaseException:
         if process.returncode is None:
             process.kill()
             await process.wait()
+        raise
+
+
+async def _flac_without_tail(path: str) -> str | None:
+    """Trim trailing bytes outside the FLAC stream only after a single benign underread.
+
+    The trimmed copy must still pass a strict -xerror decode; mid-stream corruption is rejected.
+    """
+    source = Path(path).resolve()
+    if source.suffix.lower() != ".flac":
+        return None
+    try:
+        code, _, err = await _capture_process(
+            "ffmpeg", "-nostdin", "-hide_banner", "-v", "debug", "-xerror",
+            "-i", str(source), "-map", "0:a:0", "-vn", "-f", "null", "-",
+            timeout=180,
+        )
+    except Exception:
+        return None
+    text = err.decode("utf-8", "ignore")
+    if code == 0 or not _is_flac_tail_error(text):
+        return None
+    underreads = re.findall(r"underread: (\d+) orig size: (\d+)", text)
+    if len(underreads) != 1 or text.count("decode_frame() failed") != 1:
+        return None
+    trim = int(underreads[0][0])
+    raw = source.read_bytes()
+    if not 0 < trim <= 65536 or trim >= len(raw):
+        return None
+    trimmed = source.with_name(f".{source.name}.tail-{uuid4().hex[:8]}.flac")
+    try:
+        trimmed.write_bytes(raw[:-trim])
+        check, _, _ = await _capture_process(
+            "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-xerror",
+            "-i", str(trimmed), "-map", "0:a:0", "-vn", "-f", "null", "-",
+            timeout=180,
+        )
+    except Exception:
+        trimmed.unlink(missing_ok=True)
+        return None
+    if check != 0:
+        trimmed.unlink(missing_ok=True)
+        return None
+    return str(trimmed)
+
+
+async def _ffmpeg_mp3(path: str, limit: int | None = None, *, compact: bool = False, onebot_voice: bool = False) -> str:
+    suffix = "_compact.mp3" if compact else "_voice.mp3"
+    output = str(Path(path).with_name(Path(path).stem + suffix))
+    bitrate = "48k" if onebot_voice else ("64k" if compact else "128k")
+
+    def build_args(source: str) -> list[str]:
+        args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", source, "-vn"]
+        if limit:
+            args += ["-t", str(limit)]
+        if onebot_voice:
+            args += ["-ac", "1", "-ar", "24000"]
+        return [*args, "-c:a", "libmp3lame", "-b:a", bitrate, output]
+
+    async def run_once(source: str) -> tuple[bool, str]:
+        try:
+            code, _, err = await _capture_process(*build_args(source), timeout=45)
+            stat = Path(output).stat() if Path(output).exists() else None
+            return code == 0 and stat is not None and stat.st_size >= 256, err.decode("utf-8", "ignore")
+        except BaseException:
+            Path(output).unlink(missing_ok=True)
+            raise
+
+    try:
+        ok, err = await run_once(path)
+        if not ok and Path(path).suffix.lower() == ".flac" and _is_flac_tail_error(err):
+            trimmed = await _flac_without_tail(path)
+            if trimmed:
+                try:
+                    Path(output).unlink(missing_ok=True)
+                    ok, _ = await run_once(trimmed)
+                finally:
+                    Path(trimmed).unlink(missing_ok=True)
+        if not ok or not Path(output).exists() or Path(output).stat().st_size < 256:
+            raise RuntimeError("音频转码失败")
+    except BaseException:
         Path(output).unlink(missing_ok=True)
         raise
     return output
@@ -282,6 +367,36 @@ async def _audio_ok(path: str) -> bool:
     if not FFPROBE:
         return True
     return bool(await _probe_codec(path))
+
+
+async def _probe_duration(path: str) -> float:
+    if not FFPROBE:
+        return 0.0
+    try:
+        process = await asyncio.create_subprocess_exec(
+            FFPROBE,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+            path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(process.communicate(), timeout=15)
+        return float(out.decode("utf-8", "ignore").strip() or 0) if process.returncode == 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+async def _duration_ok(path: str, expected_seconds: float) -> bool:
+    """原曲时长已知时，明显更短的音频（30/45s 试听片段）不算完整音频；没有 ffprobe 时不拦截。"""
+    if not FFPROBE or expected_seconds <= 0:
+        return True
+    got = await _probe_duration(path)
+    return got <= 0 or got >= expected_seconds * 0.85
 
 
 def _schedule_cleanup(file_path: str, keep_sec: int):
@@ -473,6 +588,10 @@ async def deliver_song(plugin, event, song, play, *, cfg, plugin_dir, options=No
                 files.add(path)
             if not await _audio_ok(path):
                 raise RuntimeError("音频文件无法解码")
+        if not preview and str(play.get("quality") or "") != "video":
+            expected_seconds = float(play.get("durationSeconds") or song.get("durationSeconds") or song.get("interval") or 0)
+            if not await _duration_ok(path, expected_seconds):
+                raise RuntimeError("音频时长明显短于原曲，疑似试听片段，已拒绝发送")
 
         if preview:
             stage = "transcode"
@@ -618,6 +737,8 @@ async def deliver_song(plugin, event, song, play, *, cfg, plugin_dir, options=No
                 hint = f"当前音源音频下载失败{status_label}（已尝试降档与代传），可稍后重试、换音质或切换其它音源。"
             else:
                 hint = f"音频下载失败{status_label}，请检查 QQ 音乐登录状态与服务器网络后重试。"
+        if "疑似试听片段" in (download_error or ""):
+            hint = "音源只返回了试听片段（时长明显短于原曲），已拒绝发送。请登录有该曲版权的账号、切换其它音源或换一首歌。"
         await plugin._reply(event, "\n".join(x for x in [text, hint, page] if x))
     return _publish_receipt(event, {"ok": sent or card_ok, "audioSent": sent, "cardSent": card_ok, "downloaded": bool(files),
             "stage": "sent" if sent else stage, "reason": "" if sent else reason}, "audio")
